@@ -1,0 +1,86 @@
+name: Actualizar precios
+on:
+  schedule:
+    - cron: "23 4 * * *"
+    - cron: "47 6 * * *"   # respaldo: solo actúa si la primera no llegó a ejecutarse
+  workflow_dispatch:       # lanzamiento manual (siempre se ejecuta)
+
+permissions:
+  contents: write
+
+concurrency:               # nunca dos actualizaciones a la vez
+  group: precios
+  cancel-in-progress: false
+
+jobs:
+  comprobar:
+    runs-on: ubuntu-latest
+    outputs:
+      skip: ${{ steps.check.outputs.skip }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: check
+        run: |
+          if [ "${{ github.event_name }}" = "schedule" ] && grep -q "\"updated\":\"$(date -u +%F)\"" products.json 2>/dev/null; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "Ya actualizado hoy: no hago nada."
+          fi
+
+  # Un job por supermercado, todos a la vez. Si uno falla, los demás se guardan igual.
+  scrapear:
+    needs: comprobar
+    if: needs.comprobar.outputs.skip != 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - super: mercadona
+            runner: ubuntu-latest
+          - super: ahorramas
+            runner: ubuntu-latest
+          - super: lidl
+            runner: ubuntu-latest
+          # Si Dia sigue dando 403 desde GitHub, instala un runner propio en tu PC o Raspberry
+          # (repo > Settings > Actions > Runners > New self-hosted runner) y cambia esta línea a:
+          #   runner: self-hosted
+          - super: dia
+            runner: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - run: python scraper_${{ matrix.super }}.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: data-${{ matrix.super }}
+          path: data/${{ matrix.super }}.json
+          retention-days: 3
+
+  # Junta lo que haya salido bien. Lo que falló conserva los datos del día anterior.
+  juntar:
+    needs: [comprobar, scrapear]
+    if: always() && needs.comprobar.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: data-*
+          path: data
+          merge-multiple: true
+      - run: python merge.py
+      - name: Guardar
+        run: |
+          git config user.name "price-bot"
+          git config user.email "price-bot@users.noreply.github.com"
+          git add products.json data/
+          git commit -m "Precios $(date +%F)" || exit 0
+          git push
