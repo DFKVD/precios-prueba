@@ -1,0 +1,5 @@
+.venv/
+venv/
+__pycache__/
+*_prueba.json
+pagina_prueba*.html
