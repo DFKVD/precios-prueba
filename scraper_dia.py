@@ -94,8 +94,13 @@ def categorias():
     soup = BeautifulSoup(WEB.get(SEMILLA), "html.parser")
     tag = soup.find("script", id="vike_pageContext")
     if not tag:
-        raise SystemExit("No encuentro el menu de Dia en la pagina (¿403 o cambio de diseno?).")
-    estado = json.loads(tag.string or tag.get_text())["INITIAL_STATE"]
+        raise SystemExit("No encuentro el menu de Dia en la pagina. Si estas en GitHub, casi seguro es el "
+                         "bloqueo antibots: ejecuta Dia con un runner propio (ver LEEME).")
+    try:
+        estado = json.loads(tag.string or tag.get_text())["INITIAL_STATE"]
+    except (ValueError, KeyError):
+        raise SystemExit("Dia devuelve una pagina sin datos (verificacion antibots). Desde GitHub suele "
+                         "pasar: ejecuta Dia con un runner propio, ver LEEME.") from None
     cats = estado["header"]["categoriesData"]["categories"]
     return [(c["id"], c["name"]) for c in cats if c.get("id")]
 

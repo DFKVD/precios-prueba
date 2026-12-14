@@ -51,5 +51,13 @@ class Navegador:
             if r.status_code == 404:
                 raise LookupError(f"404 en {url}")
             r.raise_for_status()
-            return r.json() if json_ else r.text
+            if not json_:
+                return r.text
+            try:
+                return r.json()
+            except ValueError:
+                raise RuntimeError(
+                    f"{url} no devuelve datos sino una pagina ({r.text[:120]!r}). Suele ser la "
+                    "verificacion antibots: la web no deja pasar a esta IP (pasa con los servidores de "
+                    "GitHub). Ejecuta este scraper desde tu ordenador o con un runner propio (ver LEEME).") from None
         raise RuntimeError(f"No se pudo descargar {url}")

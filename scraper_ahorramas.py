@@ -6,11 +6,13 @@ Uso:
     python scraper_ahorramas.py --prueba   # lee UNA categoria y dice cuantos productos entiende por pagina
     python scraper_ahorramas.py            # descarga todo
 
-Por que es mas rapido que el anterior:
-  - pide TAM_PAGINA (96) productos por peticion en vez de 24  -> 4 veces menos peticiones
-  - lee HILOS categorias a la vez                              -> ~4 veces menos tiempo
-  - pausa corta entre peticiones (0,3 s en vez de 1,5-2,5 s)
-Si la web empieza a responder 429 (demasiadas peticiones), baja HILOS o sube PAUSA.
+Por que es mas rapido que el anterior: pide 96 productos por peticion en vez de 24 (4 veces menos
+peticiones). Con HILOS = 1 y PAUSA = 1 s son ~3-4 minutos.
+
+Ritmo adaptativo: Ahorramas limita las peticiones por IP (responde 429). Cuando lo hace, el script
+duplica la pausa ENTRE TODAS las peticiones (respetando Retry-After si lo manda) y la va bajando poco a
+poco cuando vuelve a responder bien. Si aun asi sigue con 429 mucho rato, para y guarda lo que tenga
+(los productos no leidos conservan su ultimo precio).
 """
 import random
 import re
@@ -32,9 +34,11 @@ HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; uso-personal)"}
 RAIZ = {"frescos", "alimentacion", "bebidas", "lacteos", "limpieza",
         "cuidado-personal", "congelados", "hogar", "bebe", "mascotas"}
 TAM_PAGINA = 96
-HILOS = 4
-PAUSA = 0.3
-MAX_REINTENTOS = 4
+HILOS = 1                  # se puede subir a 2 si nunca aparecen 429
+PAUSA = 1.0                # pausa minima entre peticiones (segundos)
+PAUSA_MAX = 60.0
+MAX_REINTENTOS = 6
+MAX_429_SEGUIDOS = 12      # si pasa esto, la web nos esta frenando: se para y se guarda lo leido
 MIN_PRODUCTOS = 1000
 
 PRECIO = r"(\d{1,3}(?:\.\d{3})*,\d{2})\s*€"
@@ -52,23 +56,58 @@ def sesion():
     return _local.s
 
 
+class Ritmo:
+    """Pausa comun a todos los hilos que sube con cada 429 y baja despacio con cada respuesta buena."""
+
+    def __init__(self):
+        self.pausa, self.ultimo, self.seguidos = PAUSA, 0.0, 0
+        self.lock = threading.Lock()
+
+    def esperar_turno(self):
+        with self.lock:
+            ahora = time.time()
+            turno = max(ahora, self.ultimo + self.pausa)
+            self.ultimo = turno
+        time.sleep(max(0.0, turno - time.time()) + random.random() * 0.3)
+
+    def bien(self):
+        with self.lock:
+            self.seguidos = 0
+            self.pausa = max(PAUSA, self.pausa * 0.9)
+
+    def frenar(self, retry_after):
+        with self.lock:
+            self.seguidos += 1
+            self.pausa = min(PAUSA_MAX, max(self.pausa * 2, retry_after or 0))
+            if self.seguidos >= MAX_429_SEGUIDOS:
+                raise Frenado()
+            return self.pausa
+
+
+class Frenado(Exception):
+    pass
+
+
+RITMO = Ritmo()
+
+
 def get(url, params=None):
-    espera = 10
     for intento in range(1, MAX_REINTENTOS + 1):
+        RITMO.esperar_turno()
         try:
             r = sesion().get(url, params=params, timeout=30)
-            if r.status_code == 429 or r.status_code >= 500:
-                pedido = r.headers.get("Retry-After", "")
-                seg = min(max(int(pedido) if pedido.isdigit() else espera, espera), 120)
-                print(f"  {r.status_code} en {url}; espero {seg}s")
-                time.sleep(seg)
-                espera *= 2
-                continue
-            r.raise_for_status()
-            return r.text
         except requests.RequestException as e:
             print(f"  error de red ({e}); reintento {intento}/{MAX_REINTENTOS}")
             time.sleep(3 * intento)
+            continue
+        if r.status_code == 429 or r.status_code >= 500:
+            pedido = r.headers.get("Retry-After", "")
+            pausa = RITMO.frenar(int(pedido) if pedido.isdigit() else None)
+            print(f"  {r.status_code} en {url}; ahora {pausa:.0f}s entre peticiones")
+            continue
+        r.raise_for_status()
+        RITMO.bien()
+        return r.text
     raise RuntimeError(f"No se pudo descargar {url}")
 
 
@@ -150,7 +189,6 @@ def descargar_categoria(url):
         pagina = parsear(soup, categoria)
         nuevos = [k for k in pagina if k not in vistos]
         fusionar(vistos, pagina)
-        time.sleep(PAUSA + random.random() * PAUSA)
         if not nuevos or (esperado and len(vistos) >= esperado):
             break
         inicio += len(pagina)
@@ -199,15 +237,23 @@ def main():
         raise SystemExit("No encontre categorias en la portada; la web habra cambiado.")
     print(f"{len(nivel2)} categorias, {HILOS} a la vez")
 
-    encontrados, fallidas = {}, []
+    encontrados, fallidas, frenado = {}, [], False
     with ThreadPoolExecutor(HILOS) as pool:
         futuros = {pool.submit(leer, u, todas): u for u in nivel2}
         for fut in as_completed(futuros):
             try:
                 fusionar(encontrados, fut.result())
+            except Frenado:
+                if not frenado:
+                    print("La web sigue respondiendo 429: paro y guardo lo leido hasta ahora.")
+                    frenado = True
+                    for f in futuros:
+                        f.cancel()
+                fallidas.append(futuros[fut])
             except RuntimeError as e:
                 print(f"  FALLO {futuros[fut]}: {e}")
                 fallidas.append(futuros[fut])
+    fallidas += [u for f, u in futuros.items() if f.cancelled()]
     print(f"Descarga en {time.time() - inicio:.0f}s; {len(fallidas)} categorias fallidas")
     guardar("ahorramas", PREFIJO, encontrados, completo=not fallidas, min_productos=MIN_PRODUCTOS)
 
